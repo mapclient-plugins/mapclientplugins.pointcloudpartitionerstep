@@ -3,7 +3,7 @@
 ################################################################################
 ## Form generated from reading UI file 'selectionwidget.ui'
 ##
-## Created by: Qt User Interface Compiler version 6.8.1
+## Created by: Qt User Interface Compiler version 6.11.1
 ##
 ## WARNING! All changes made in this file will be lost when recompiling UI file!
 ################################################################################
@@ -15,9 +15,9 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QFont, QFontDatabase, QGradient, QIcon,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
-from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLayout,
-    QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-    QSpacerItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox,
+    QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
 
 class Ui_Selection(object):
     def setupUi(self, Selection):
@@ -77,21 +77,50 @@ class Ui_Selection(object):
 
         self.gridLayout_4 = QGridLayout()
         self.gridLayout_4.setObjectName(u"gridLayout_4")
+        self.labelSearchRadius = QLabel(Selection)
+        self.labelSearchRadius.setObjectName(u"labelSearchRadius")
+        self.labelSearchRadius.setEnabled(False)
+
+        self.gridLayout_4.addWidget(self.labelSearchRadius, 0, 0, 1, 1)
+
+        self.doubleSpinBoxSearchRadius = QDoubleSpinBox(Selection)
+        self.doubleSpinBoxSearchRadius.setObjectName(u"doubleSpinBoxSearchRadius")
+        self.doubleSpinBoxSearchRadius.setEnabled(False)
+        self.doubleSpinBoxSearchRadius.setDecimals(6)
+        self.doubleSpinBoxSearchRadius.setMinimum(0.000001000000000)
+        self.doubleSpinBoxSearchRadius.setMaximum(1000000.000000000000000)
+        self.doubleSpinBoxSearchRadius.setStepType(QAbstractSpinBox.AdaptiveDecimalStepType)
+        self.doubleSpinBoxSearchRadius.setValue(1.000000000000000)
+
+        self.gridLayout_4.addWidget(self.doubleSpinBoxSearchRadius, 0, 1, 1, 1)
+
+        self.pushButtonComputeDistances = QPushButton(Selection)
+        self.pushButtonComputeDistances.setObjectName(u"pushButtonComputeDistances")
+        self.pushButtonComputeDistances.setEnabled(False)
+
+        self.gridLayout_4.addWidget(self.pushButtonComputeDistances, 0, 2, 1, 1)
+
         self.labelTolerance = QLabel(Selection)
         self.labelTolerance.setObjectName(u"labelTolerance")
         self.labelTolerance.setEnabled(False)
 
-        self.gridLayout_4.addWidget(self.labelTolerance, 0, 0, 1, 1)
+        self.gridLayout_4.addWidget(self.labelTolerance, 1, 0, 1, 1)
 
         self.doubleSpinBoxTolerance = QDoubleSpinBox(Selection)
         self.doubleSpinBoxTolerance.setObjectName(u"doubleSpinBoxTolerance")
         self.doubleSpinBoxTolerance.setEnabled(False)
         self.doubleSpinBoxTolerance.setDecimals(6)
-        self.doubleSpinBoxTolerance.setMaximum(99.999999000000003)
-        self.doubleSpinBoxTolerance.setSingleStep(0.000001000000000)
+        self.doubleSpinBoxTolerance.setMaximum(1000000.000000000000000)
+        self.doubleSpinBoxTolerance.setStepType(QAbstractSpinBox.AdaptiveDecimalStepType)
         self.doubleSpinBoxTolerance.setValue(0.000010000000000)
 
-        self.gridLayout_4.addWidget(self.doubleSpinBoxTolerance, 0, 1, 1, 1)
+        self.gridLayout_4.addWidget(self.doubleSpinBoxTolerance, 1, 1, 1, 1)
+
+        self.labelDistanceCacheStatus = QLabel(Selection)
+        self.labelDistanceCacheStatus.setObjectName(u"labelDistanceCacheStatus")
+        self.labelDistanceCacheStatus.setEnabled(False)
+
+        self.gridLayout_4.addWidget(self.labelDistanceCacheStatus, 2, 0, 1, 3)
 
 
         self.verticalLayout.addLayout(self.gridLayout_4)
@@ -165,7 +194,19 @@ class Ui_Selection(object):
         self.label_3.setText(QCoreApplication.translate("Selection", u"Selection Type:", None))
         self.label_2.setText(QCoreApplication.translate("Selection", u"Selection Mode:", None))
         self.pushButtonInvertSelection.setText(QCoreApplication.translate("Selection", u"Invert Selection", None))
+#if QT_CONFIG(tooltip)
+        self.labelSearchRadius.setToolTip(QCoreApplication.translate("Selection", u"Maximum distance from the surfaces to search for points. Changing it requires the distances to be computed again.", None))
+#endif // QT_CONFIG(tooltip)
+        self.labelSearchRadius.setText(QCoreApplication.translate("Selection", u"Max Search Distance:", None))
+#if QT_CONFIG(tooltip)
+        self.pushButtonComputeDistances.setToolTip(QCoreApplication.translate("Selection", u"Compute the nearest surface and distance for every point within the max search distance.", None))
+#endif // QT_CONFIG(tooltip)
+        self.pushButtonComputeDistances.setText(QCoreApplication.translate("Selection", u"Compute", None))
+#if QT_CONFIG(tooltip)
+        self.labelTolerance.setToolTip(QCoreApplication.translate("Selection", u"Points closer than this to the selected surface are selected. Limited to the max search distance.", None))
+#endif // QT_CONFIG(tooltip)
         self.labelTolerance.setText(QCoreApplication.translate("Selection", u"Surface-Point Tolerance:", None))
+        self.labelDistanceCacheStatus.setText(QCoreApplication.translate("Selection", u"Distances not computed.", None))
         self.pushButtonSelectPointsOnSurface.setText(QCoreApplication.translate("Selection", u"Select Points on Surface", None))
         self.pushButtonDeleteSelectedSurfaceSection.setText(QCoreApplication.translate("Selection", u"Delete Selected Surface Section", None))
         self.label_4.setText(QCoreApplication.translate("Selection", u"Delete History:", None))

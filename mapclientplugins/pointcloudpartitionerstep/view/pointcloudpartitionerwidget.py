@@ -32,6 +32,9 @@ from mapclientplugins.pointcloudpartitionerstep.view.ui_pointcloudpartitionerwid
 from mapclientplugins.pointcloudpartitionerstep.view.ui_selectionwidget import Ui_Selection
 
 
+DEFAULT_SEARCH_RADIUS_EDGE_LENGTH_MULTIPLE = 3.0
+
+
 def _select_elements(field_module, mesh_selection_group, element_identifiers):
     region = field_module.getRegion()
     mesh = mesh_selection_group.getMasterMesh()
@@ -94,6 +97,8 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._surfaces_field_list = ["---"]
         self._connected_sets = []
         self._progress_dialog = None
+        self._loaded_tolerance = None
+        self._loaded_search_radius = None
 
         self._groups = []
         self._group_materials = []
@@ -137,7 +142,8 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._selection_ui.pushButtonDeleteSelectedSurfaceSection.clicked.connect(self._delete_selected_surfaces)
         self._selection_ui.comboBoxDeleteSurfaceHistory.currentIndexChanged.connect(
             self._delete_surface_history_index_changed)
-        self._selection_ui.doubleSpinBoxTolerance.valueChanged.connect(self._tolerance_value_changed)
+        self._selection_ui.doubleSpinBoxSearchRadius.valueChanged.connect(self._search_radius_changed)
+        self._selection_ui.pushButtonComputeDistances.clicked.connect(self._compute_distances_clicked)
         self._selection_ui.pushButtonInvertSelection.clicked.connect(self._invert_selection_clicked)
 
     def _setup_dock_widget(self):
@@ -192,11 +198,14 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
     def _update_point_cloud_field(self):
         self._model.update_point_cloud_coordinates(self._coordinates_ui.pointsFieldComboBox.currentText())
         self._scene.update_point_cloud_coordinates()
+        self._reset_distance_cache()
         # self._ui.widgetZinc.view_all()
 
     def _update_mesh_field(self):
         self._model.update_mesh_coordinates(self._coordinates_ui.meshFieldComboBox.currentText())
         self._scene.update_mesh_coordinates()
+        self._connected_sets = []
+        self._reset_distance_cache()
         # self._ui.widgetZinc.view_all()
 
     def _setup_table_view(self):
@@ -221,9 +230,6 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
     def _setup_point_size_spin_box(self):
         self._display_settings_ui.pointSizeSpinBox.setValue(self._scene.get_point_size())
 
-    def _tolerance_value_changed(self, value):
-        self._model.reset_connected_set_index_field()
-
     def load(self, points_file_location, surfaces_file_location):
         previous_hash = self._load_settings()
         self._input_hash = _generate_hash(points_file_location)
@@ -239,6 +245,28 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._update_node_graphics_subgroup()
         self._setup_field_combo_boxes()
         self._load_deleted_surfaces()
+        self._apply_search_settings()
+
+    def _apply_search_settings(self):
+        """
+        Set the search radius and tolerance from the saved settings, defaulting the search
+        radius to a multiple of the mean element edge length. The search radius is set
+        first because it limits the tolerance.
+        """
+        tolerance = self._loaded_tolerance
+        search_radius = self._loaded_search_radius
+        if search_radius is None and self._model.get_mesh_coordinates() is not None:
+            mean_edge_length = self._model.mean_element_edge_length()
+            if mean_edge_length:
+                search_radius = DEFAULT_SEARCH_RADIUS_EDGE_LENGTH_MULTIPLE * mean_edge_length
+        if search_radius is not None and tolerance is not None:
+            search_radius = max(search_radius, tolerance)
+
+        if search_radius is not None:
+            self._selection_ui.doubleSpinBoxSearchRadius.setValue(search_radius)
+        self._search_radius_changed(self._selection_ui.doubleSpinBoxSearchRadius.value())
+        if tolerance is not None:
+            self._selection_ui.doubleSpinBoxTolerance.setValue(tolerance)
 
     def _get_regions_fields(self, region, field_list, include_nodes):
         field_module = region.getFieldmodule()
@@ -477,6 +505,7 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         scene_filter = scene_filter_module.createScenefilterFieldDomainType(selection_type)
         self._selection_handler.set_scene_filter(scene_filter)
         self._selection_ui.comboBoxDeleteSurfaceHistory.setEnabled(current_selection_type == "Surface Sections")
+        self._update_search_widgets_enabled()
 
     def _connected_set_index(self, element_id):
         for index, connected_set in enumerate(self._connected_sets):
@@ -490,116 +519,68 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         return progress
 
+    def _compute_point_surface_distances(self):
+        """
+        Compute the nearest surface and distance for all points within the search radius.
+
+        :return: True if the distances are available, False if the computation was cancelled.
+        """
+        if not self._ensure_connected_sets():
+            return False
+
+        search_radius = self._selection_ui.doubleSpinBoxSearchRadius.value()
+        self._progress_dialog = self._prepare_progress_dialog("Calculating locations ...", "Cancel", 1000)
+        ignore_identifiers = self._list_ignore_element_identifiers()
+        completed = self._model.compute_point_surface_distances(self._connected_sets, ignore_identifiers, search_radius,
+                                                                self._progress_dialog)
+        self._progress_dialog.close()
+        self._update_distance_cache_status()
+        return completed
+
+    def _distance_cache_is_current(self):
+        return self._model.get_cached_search_radius() == self._selection_ui.doubleSpinBoxSearchRadius.value()
+
+    def _compute_distances_clicked(self):
+        self._compute_point_surface_distances()
+
     def _select_points_on_surface(self):
         selection_mesh_group = self._get_mesh_selection_group()
-        point_coordinate_field = self._model.get_point_cloud_coordinates()
-        point_field_module = point_coordinate_field.getFieldmodule()
+        element = selection_mesh_group.createElementiterator().next()
+        if not element.isValid():
+            return
 
-        self._progress_dialog = self._prepare_progress_dialog("Calculating locations ...", "Cancel", 1000)
+        if not self._distance_cache_is_current() and not self._compute_point_surface_distances():
+            return
 
-        if self._model.get_connected_set_index_field() is None:
-            ignore_identifiers = self._list_ignore_element_identifiers()
-            tolerance_value = self._selection_ui.doubleSpinBoxTolerance.value()
-            self._model.determine_point_connected_surface(self._connected_sets, ignore_identifiers, tolerance_value,
-                                                          self._progress_dialog)
-            # mesh_coordinate_field = self._model.get_mesh_coordinates()
-            #
-            # mesh_region = self._model.get_surfaces_region()
-            #
-            # mesh_field_module = mesh_coordinate_field.getFieldmodule()
-            #
-            # mesh2d = mesh_field_module.findMeshByDimension(2)
-            #
-            # # Transfer datapoints over to mesh region.
-            # data_points = self._model.get_data_points()
-            # copy_nodeset(mesh_region, data_points)
-            # copied_data_points = mesh_field_module.findNodesetByFieldDomainType(Field.DOMAIN_TYPE_DATAPOINTS)
-            #
-            # self._progress_dialog = self._prepare_progress_dialog("Calculating locations ...", "Cancel", copied_data_points.getSize())
-            #
-            # with ChangeManager(mesh_field_module), ChangeManager(point_field_module):
-            #     self._connected_set_index_field = point_field_module.createFieldFiniteElement(1)
-            #     find_host_coordinates = mesh_field_module.createFieldFindMeshLocation(mesh_coordinate_field, mesh_coordinate_field, mesh2d)
-            #     find_host_coordinates.setSearchMode(FieldFindMeshLocation.SEARCH_MODE_NEAREST)
-            #     host_coordinates = mesh_field_module.createFieldEmbedded(mesh_coordinate_field, find_host_coordinates)
-            #
-            #     data_projection_delta_coordinate_field = mesh_field_module.createFieldSubtract(
-            #                 mesh_coordinate_field,
-            #                 host_coordinates)
-            #     data_projection_error_field = mesh_field_module.createFieldMagnitude(
-            #                 data_projection_delta_coordinate_field)
-            #     tolerance_value = self._selection_ui.doubleSpinBoxTolerance.value()
-            #     tolerance_field = mesh_field_module.createFieldConstant(tolerance_value)
-            #
-            #     conditional_field = mesh_field_module.createFieldLessThan(data_projection_error_field, tolerance_field)
-            #
-            #     datapoint_template = data_points.createNodetemplate()
-            #     datapoint_template.defineField(self._connected_set_index_field)
-            #
-            #     identifiers = get_identifiers(copied_data_points)
-            #     divisions = 1
-            #     chunk_size = len(identifiers) // divisions
-            #     split_identifiers = [identifiers[i * chunk_size: (i + 1) * chunk_size] for i in range(divisions)]
-            #     remainder = identifiers[divisions*chunk_size:]
-            #     if remainder:
-            #         split_identifiers.append(remainder)
-            #
-            #     cancelled = False
-            #     count = 0
-            #
-            #     num_datapoints = len(identifiers)
-            #     update_interval = max(1, int(num_datapoints * 0.01))
-            #     progress_report_points = set([i for i in range(update_interval)] + [i for i in range(update_interval, num_datapoints, update_interval)])
-            #     identifier_surface_index_map = {}
-            #     mesh_cache = mesh_field_module.createFieldcache()
-            #     st_time = int_time = time.time()
-            #     for identifier in identifiers:
-            #         datapoint = copied_data_points.findNodeByIdentifier(identifier)
-            #         element_identifier, value = _find_datapoint_location(mesh_cache, conditional_field, find_host_coordinates, datapoint)
-            #
-            #         # if value > 0.5:
-            #         #     index = self._connected_set_index(element_identifier)
-            #         #     if index != -1:
-            #         #         identifier_surface_index_map[identifier] = index
-            #
-            #         if count in progress_report_points:
-            #             now = time.time()
-            #             print(f"Elapsed time [{count}/{num_datapoints}]: {now - st_time:.2f} {now - int_time:.2f}")
-            #             int_time = now
-            #             self._progress_dialog.setValue(count)
-            #         count += 1
-            #         if self._progress_dialog.wasCanceled():
-            #             cancelled = True
-            #             break
-            #
-            #     self._progress_dialog.setValue(num_datapoints)
-            #     copied_data_points.destroyAllNodes()
-            #     if cancelled:
-            #         self._connected_set_index_field = None
-            #
-            #     print(len(identifier_surface_index_map))
-            #     point_cache = point_field_module.createFieldcache()
-            #     # point_datapoint = data_points.findNodeByIdentifier(identifier)
-            #     # point_datapoint.merge(datapoint_template)
-            #     # point_cache.setNode(point_datapoint)
-            #     # self._connected_set_index_field.assignReal(point_cache, index)
+        index = self._connected_set_index(element.getIdentifier())
+        tolerance = self._selection_ui.doubleSpinBoxTolerance.value()
+        conditional_field = self._model.create_points_near_surface_condition(index, tolerance)
 
-        if self._model.get_connected_set_index_field() is not None:
-            element = selection_mesh_group.createElementiterator().next()
-            index = self._connected_set_index(element.getIdentifier())
-            with ChangeManager(point_field_module):
-                constant_field = point_field_module.createFieldConstant(index)
-                conditional_field = point_field_module.createFieldEqualTo(self._model.get_connected_set_index_field(),
-                                                                          constant_field)
+        selection_group = self._get_node_selection_group()
+        scene = self._model.get_points_region().getScene()
+        with ChangeManager(scene):
+            selection_group.addNodesConditional(conditional_field)
 
-            selection_group = self._get_node_selection_group()
-            points_region = self._model.get_points_region()
-            scene = points_region.getScene()
-            with ChangeManager(scene):
-                selection_group.addNodesConditional(conditional_field)
+        selection_mesh_group.removeAllElements()
+        self._selection_updated()
 
-            selection_mesh_group.removeAllElements()
-            self._selection_updated()
+    def _search_radius_changed(self, value):
+        self._selection_ui.doubleSpinBoxTolerance.setMaximum(value)
+        self._update_distance_cache_status()
+
+    def _reset_distance_cache(self):
+        self._model.reset_point_surface_cache()
+        self._update_distance_cache_status()
+
+    def _update_distance_cache_status(self):
+        cached_radius = self._model.get_cached_search_radius()
+        if cached_radius is None:
+            text = "Distances not computed."
+        elif self._distance_cache_is_current():
+            text = f"Distances computed to max search distance {cached_radius:g}."
+        else:
+            text = f"Distances computed to max search distance {cached_radius:g}; press Compute to update."
+        self._selection_ui.labelDistanceCacheStatus.setText(text)
 
     def _selection_updated(self):
         self._ui_update_selection_dependent_buttons()
@@ -620,12 +601,18 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         whole_surfaces = self._selection_ui.comboBoxSelectionType.currentText() == "Whole Surfaces"
         surface_sections = self._selection_ui.comboBoxSelectionType.currentText() == "Surface Sections"
         self._selection_ui.pushButtonSelectPointsOnSurface.setEnabled(mesh_selected and whole_surfaces)
-        self._selection_ui.labelTolerance.setEnabled(mesh_selected and whole_surfaces)
-        self._selection_ui.doubleSpinBoxTolerance.setEnabled(mesh_selected and whole_surfaces)
+        self._update_search_widgets_enabled()
         self._selection_ui.pushButtonDeleteSelectedSurfaceSection.setEnabled(mesh_selected and surface_sections)
 
         if mesh_selected and whole_surfaces:
             self._select_connected_mesh_elements(mesh_selection_group)
+
+    def _update_search_widgets_enabled(self):
+        whole_surfaces = self._selection_ui.comboBoxSelectionType.currentText() == "Whole Surfaces"
+        for widget in [self._selection_ui.labelSearchRadius, self._selection_ui.doubleSpinBoxSearchRadius,
+                       self._selection_ui.pushButtonComputeDistances, self._selection_ui.labelTolerance,
+                       self._selection_ui.doubleSpinBoxTolerance, self._selection_ui.labelDistanceCacheStatus]:
+            widget.setEnabled(whole_surfaces)
 
     def _update_progress(self, value):
         self._progress_dialog.setValue(value)
@@ -639,11 +626,14 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
 
         return sorted(identifiers)
 
-    def _select_connected_mesh_elements(self, mesh_selection_group):
-        coordinate_field = self._model.get_mesh_coordinates()
-        field_module = coordinate_field.getFieldmodule()
+    def _ensure_connected_sets(self):
+        """
+        Find the connected surfaces if they are not already known.
 
+        :return: True if the connected surfaces are available, False if finding them was cancelled.
+        """
         if len(self._connected_sets) == 0:
+            coordinate_field = self._model.get_mesh_coordinates()
             mesh = self._model.get_mesh()
             element_count = mesh.getSize()
             identifiers = self._list_ignore_element_identifiers()
@@ -654,9 +644,16 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
                                                              progress_callback=self._update_progress)
             self._progress_dialog.setValue(element_count)
             if connected_sets is None:
-                return
+                return False
 
             self._connected_sets = connected_sets
+
+        return True
+
+    def _select_connected_mesh_elements(self, mesh_selection_group):
+        field_module = self._model.get_mesh_coordinates().getFieldmodule()
+        if not self._ensure_connected_sets():
+            return
 
         initial_element = mesh_selection_group.createElementiterator().next()
         initial_element_identifier = initial_element.getIdentifier()
@@ -676,7 +673,7 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._surface_selection_updated()
         self._update_delete_field_function_2()
         self._connected_sets = []
-        self._model.reset_connected_set_index_field()
+        self._reset_distance_cache()
 
     def _create_element_group_from_identifiers(self, identifiers):
         surface_mesh = self._model.get_mesh()
@@ -721,7 +718,8 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
 
     def _delete_surface_history_index_changed(self, index):
         self._update_delete_field_function_2()
-        self._model.reset_connected_set_index_field()
+        self._connected_sets = []
+        self._reset_distance_cache()
 
     def _invert_selection_clicked(self):
         points_region = self._model.get_points_region()
@@ -787,6 +785,7 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._save_settings()
         self._remove_ui_region()
         self._clear_selection_group()
+        self._model.reset_point_surface_cache()
         self._write()
         self._callback()
 
@@ -805,8 +804,8 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
 
             if "point_size" in settings:
                 self._display_settings_ui.pointSizeSpinBox.setValue(settings["point_size"])
-            if "tolerance" in settings:
-                self._selection_ui.doubleSpinBoxTolerance.setValue(settings["tolerance"])
+            self._loaded_tolerance = settings.get("tolerance")
+            self._loaded_search_radius = settings.get("search_radius")
 
             return settings["input_hash"] if "input_hash" in settings else None
         return None
@@ -846,6 +845,7 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
             "input_hash": self._input_hash,
             "point_size": self._display_settings_ui.pointSizeSpinBox.value(),
             "tolerance": self._selection_ui.doubleSpinBoxTolerance.value(),
+            "search_radius": self._selection_ui.doubleSpinBoxSearchRadius.value(),
             "deleted_surfaces": deleted_surfaces,
         }
 

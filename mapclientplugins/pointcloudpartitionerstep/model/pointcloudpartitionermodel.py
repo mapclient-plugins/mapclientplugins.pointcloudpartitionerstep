@@ -3,10 +3,8 @@ Created: April, 2023
 
 @author: tsalemink
 """
-import math
-
 from cmlibs.maths.octree import VolumeOctree
-from cmlibs.maths.vectorops import sub, dot, cross, normalize
+from cmlibs.maths.vectorops import add, sub, dot, magnitude, mult
 from cmlibs.utils.zinc.general import ChangeManager
 from cmlibs.utils.zinc.region import convert_nodes_to_datapoints
 from cmlibs.utils.zinc.scene import scene_create_selection_group
@@ -22,7 +20,9 @@ class PointCloudPartitionerModel(object):
         self._mesh_coordinates_field = None
         self._point_cloud_data_points = None
         self._point_selection_group = None
-        self._connected_set_index_field = None
+        self._surface_index_field = None
+        self._surface_distance_field = None
+        self._cached_search_radius = None
         self._mesh = None
 
         self._context = Context("PointCloudPartitioner")
@@ -42,11 +42,61 @@ class PointCloudPartitionerModel(object):
     def get_selection_filter(self):
         return self._selection_filter
 
-    def get_connected_set_index_field(self):
-        return self._connected_set_index_field
+    def get_cached_search_radius(self):
+        """
+        Get the search radius the cached point surface distances were computed with.
 
-    def reset_connected_set_index_field(self):
-        self._connected_set_index_field = None
+        :return: Search radius, or None if there is no cache.
+        """
+        return self._cached_search_radius
+
+    def reset_point_surface_cache(self):
+        """
+        Clear the cached nearest surface index and distance for each data point.
+        The cache fields are undefined on the data points so they are not written out.
+        """
+        self._cached_search_radius = None
+        if self._surface_index_field is None:
+            return
+
+        data_points = self.get_data_points()
+        field_module = self._surface_index_field.getFieldmodule()
+        with ChangeManager(field_module):
+            node_template = data_points.createNodetemplate()
+            node_template.undefineField(self._surface_index_field)
+            node_template.undefineField(self._surface_distance_field)
+            node_iterator = data_points.createNodeiterator()
+            node = node_iterator.next()
+            while node.isValid():
+                node.merge(node_template)
+                node = node_iterator.next()
+
+    def create_points_near_surface_condition(self, surface_index, tolerance):
+        """
+        Create a field that is true for data points whose nearest surface is surface_index
+        and which are within tolerance of it. Data points without a cached surface are false.
+        """
+        field_module = self._surface_index_field.getFieldmodule()
+        with ChangeManager(field_module):
+            on_surface = field_module.createFieldEqualTo(self._surface_index_field,
+                                                         field_module.createFieldConstant(surface_index))
+            within_tolerance = field_module.createFieldLessThan(self._surface_distance_field,
+                                                                field_module.createFieldConstant(tolerance))
+            return field_module.createFieldAnd(on_surface, within_tolerance)
+
+    def mean_element_edge_length(self):
+        """
+        Get the mean edge length of the surface mesh elements, or None if it cannot be computed.
+        """
+        _, element_points, _ = _transform_mesh_to_list_form(self._mesh, self.get_mesh_coordinates(), [])
+        total = 0.0
+        count = 0
+        for pts in element_points:
+            for edge_start, edge_end in _element_edges(pts):
+                total += magnitude(sub(edge_end, edge_start))
+                count += 1
+
+        return total / count if count else None
 
     def load(self, points_file_location, surface_segmentation_file_location):
         self._points_region.readFile(points_file_location)
@@ -134,23 +184,27 @@ class PointCloudPartitionerModel(object):
         material_module = self._context.getMaterialmodule()
         material_module.defineStandardMaterials()
 
-    def determine_point_connected_surface(self, connected_sets, ignore_identifiers, tolerance, progress_bar=None):
+    def compute_point_surface_distances(self, connected_sets, ignore_identifiers, search_radius, progress_bar=None):
+        """
+        For every data point within search_radius of the surface mesh, cache the index of the
+        connected set containing the nearest element and the distance to it.
+
+        :param connected_sets: List of sets of element identifiers, one per connected surface.
+        :param ignore_identifiers: Identifiers of elements to leave out of the search.
+        :param search_radius: Maximum distance from the surface to search.
+        :param progress_bar: Optional QProgressDialog.
+        :return: True if the computation completed, False if it was cancelled.
+        """
+        self.reset_point_surface_cache()
+
         data_points = self.get_data_points()
         point_coordinate_field = self.get_point_cloud_coordinates()
         data_points_identifiers, data_points_location = _get_data_points(data_points, point_coordinate_field)
         num_data_points = len(data_points_location)
-        field_module = point_coordinate_field.getFieldmodule()
-        with ChangeManager(field_module):
-            field_cache = field_module.createFieldcache()
-            # nodeset_mean = field_module.createFieldNodesetMean(point_coordinate_field, data_points)
-            nodeset_minimum = field_module.createFieldNodesetMinimum(point_coordinate_field, data_points)
-            nodeset_maximum = field_module.createFieldNodesetMaximum(point_coordinate_field, data_points)
-            # result, mean_point = nodeset_mean.evaluateReal(field_cache, 3)
-            result, min_bounding_point = nodeset_minimum.evaluateReal(field_cache, 3)
-            result, max_bounding_point = nodeset_maximum.evaluateReal(field_cache, 3)
+
         element_identifiers, element_points, element_data = _transform_mesh_to_list_form(self._mesh, self.get_mesh_coordinates(), ignore_identifiers, progress_bar)
         if element_identifiers is None:
-            return
+            return False
         num_elements = len(element_identifiers)
 
         update_indexes = {}
@@ -163,10 +217,12 @@ class PointCloudPartitionerModel(object):
 
         connected_surface_map = {c: i for i, k in enumerate(connected_sets) for c in k}
 
-        # Populate Octtree.
-        bb = [min_bounding_point, max_bounding_point]
-        o = VolumeOctree(bb, tolerance)
+        # Populate Octree, bounding both the data points and the mesh so objects subdivide well.
+        bb = _bounding_box(data_points_location + [pt for pts in element_points for pt in pts])
+        o = VolumeOctree(bb, search_radius)
         for i, t in enumerate(element_points):
+            if len(t) < 3 or element_identifiers[i] not in connected_surface_map:
+                continue
             obj = DataObject({
                 "identifier": element_identifiers[i],
                 "surface": connected_surface_map[element_identifiers[i]],
@@ -176,7 +232,7 @@ class PointCloudPartitionerModel(object):
             if i in update_indexes:
                 progress_bar.setValue(i)
                 if progress_bar.wasCanceled():
-                    return
+                    return False
 
         if progress_bar is not None:
             progress_bar.setValue(num_elements)
@@ -189,35 +245,116 @@ class PointCloudPartitionerModel(object):
             progress_bar.setMaximum(num_data_points)
 
         data_point_surface_map = {}
-        count = 0
         for i, p in enumerate(data_points_location):
             found = o.find_object(p)
-            count += 1
             if found:
-                data_point_surface_map[data_points_identifiers[i]] = found.surface()
+                data_point_surface_map[data_points_identifiers[i]] = (found.surface(), found.distance(p, search_radius))
 
             if i in update_indexes:
                 progress_bar.setValue(i)
                 if progress_bar.wasCanceled():
-                    return
+                    return False
 
         field_module = point_coordinate_field.getFieldmodule()
         with ChangeManager(field_module):
-            self._connected_set_index_field = field_module.createFieldFiniteElement(1)
+            if self._surface_index_field is None:
+                self._surface_index_field = field_module.createFieldFiniteElement(1)
+                self._surface_distance_field = field_module.createFieldFiniteElement(1)
 
             datapoint_template = data_points.createNodetemplate()
-            datapoint_template.defineField(self._connected_set_index_field)
+            datapoint_template.defineField(self._surface_index_field)
+            datapoint_template.defineField(self._surface_distance_field)
 
             point_cache = field_module.createFieldcache()
-            for identifier in data_points_identifiers:
-                if identifier in data_point_surface_map:
-                    point_datapoint = data_points.findNodeByIdentifier(identifier)
-                    point_datapoint.merge(datapoint_template)
-                    point_cache.setNode(point_datapoint)
-                    self._connected_set_index_field.assignReal(point_cache, data_point_surface_map[identifier])
+            for identifier, (surface_index, distance) in data_point_surface_map.items():
+                point_datapoint = data_points.findNodeByIdentifier(identifier)
+                point_datapoint.merge(datapoint_template)
+                point_cache.setNode(point_datapoint)
+                self._surface_index_field.assignReal(point_cache, surface_index)
+                self._surface_distance_field.assignReal(point_cache, distance)
+
+        self._cached_search_radius = search_radius
 
         if progress_bar is not None:
             progress_bar.setValue(num_data_points)
+
+        return True
+
+
+def _bounding_box(points):
+    minimum = [min(c) for c in zip(*points)]
+    maximum = [max(c) for c in zip(*points)]
+    return [minimum, maximum]
+
+
+def _element_edges(pts):
+    """
+    Edges of a linear triangle (3 points) or bilinear quad (4 points, Zinc local node order).
+    """
+    if len(pts) == 4:
+        return [(pts[0], pts[1]), (pts[1], pts[3]), (pts[3], pts[2]), (pts[2], pts[0])]
+    if len(pts) == 3:
+        return [(pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])]
+    return []
+
+
+def _element_triangles(pts):
+    """
+    Triangles covering a linear triangle (3 points) or, approximately, a bilinear quad (4 points).
+    """
+    if len(pts) == 4:
+        return [(pts[0], pts[1], pts[3]), (pts[0], pts[3], pts[2])]
+    return [(pts[0], pts[1], pts[2])]
+
+
+def _point_triangle_distance(p, a, b, c):
+    """
+    Distance from point p to the closest point on triangle a, b, c.
+    From Ericson, Real-Time Collision Detection, closest point on triangle to point.
+    """
+    ab = sub(b, a)
+    ac = sub(c, a)
+    ap = sub(p, a)
+    d1 = dot(ab, ap)
+    d2 = dot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return magnitude(ap)
+
+    bp = sub(p, b)
+    d3 = dot(ab, bp)
+    d4 = dot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+        return magnitude(bp)
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 <= d1 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        return magnitude(sub(p, add(a, mult(ab, v))))
+
+    cp = sub(p, c)
+    d5 = dot(ab, cp)
+    d6 = dot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+        return magnitude(cp)
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 <= d2 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        return magnitude(sub(p, add(a, mult(ac, w))))
+
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 <= (d4 - d3) and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return magnitude(sub(p, add(b, mult(sub(c, b), w))))
+
+    den = va + vb + vc
+    if den == 0.0:
+        # Degenerate triangle with all edge tests failing; fall back to the nearest vertex.
+        return min(magnitude(ap), magnitude(bp), magnitude(cp))
+
+    v = vb / den
+    w = vc / den
+    return magnitude(sub(p, add(a, add(mult(ab, v), mult(ac, w)))))
 
 
 def _get_data_points(data_points_group, coordinate_field):
@@ -301,6 +438,7 @@ class DataObject:
 
     def __init__(self, data):
         self._data = data
+        self._triangles = _element_triangles(data["points"])
 
     def identifier(self):
         return self._data["identifier"]
@@ -312,22 +450,8 @@ class DataObject:
         return self._data["surface"]
 
     def distance(self, pt, tol):
-        pts = self._data["points"]
-        v0 = sub(pts[1], pts[0])
-        v1 = sub(pts[2], pts[0])
-        n = normalize(cross(v1, v0))
-        v2 = sub(pt, pts[0])
-        if math.fabs(dot(v2, n)) < tol:
-            dot00 = dot(v0, v0)
-            dot01 = dot(v0, v1)
-            dot02 = dot(v0, v2)
-            dot11 = dot(v1, v1)
-            dot12 = dot(v1, v2)
-            inv_den = 1 / (dot00 * dot11 - dot01 * dot01)
-            u = (dot11 * dot02 - dot00 * dot12) * inv_den
-            v = (dot00 * dot12 - dot01 * dot02) * inv_den
-
-            if (u >= -tol) and (v >= -tol) and (u + v < (1 + tol)):
-                return 0.0
-
-        return math.inf
+        """
+        Distance from pt to the closest point on this element.
+        The caller compares the result with tol.
+        """
+        return min(_point_triangle_distance(pt, *t) for t in self._triangles)

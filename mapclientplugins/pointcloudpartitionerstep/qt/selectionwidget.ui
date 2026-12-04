@@ -78,16 +78,67 @@
    <item>
     <layout class="QGridLayout" name="gridLayout_4">
      <item row="0" column="0">
+      <widget class="QLabel" name="labelSearchRadius">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>Maximum distance from the surfaces to search for points. Changing it requires the distances to be computed again.</string>
+       </property>
+       <property name="text">
+        <string>Max Search Distance:</string>
+       </property>
+      </widget>
+     </item>
+     <item row="0" column="1">
+      <widget class="QDoubleSpinBox" name="doubleSpinBoxSearchRadius">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="decimals">
+        <number>6</number>
+       </property>
+       <property name="minimum">
+        <double>0.000001000000000</double>
+       </property>
+       <property name="maximum">
+        <double>1000000.000000000000000</double>
+       </property>
+       <property name="stepType">
+        <enum>QAbstractSpinBox::AdaptiveDecimalStepType</enum>
+       </property>
+       <property name="value">
+        <double>1.000000000000000</double>
+       </property>
+      </widget>
+     </item>
+     <item row="0" column="2">
+      <widget class="QPushButton" name="pushButtonComputeDistances">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>Compute the nearest surface and distance for every point within the max search distance.</string>
+       </property>
+       <property name="text">
+        <string>Compute</string>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="0">
       <widget class="QLabel" name="labelTolerance">
        <property name="enabled">
         <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>Points closer than this to the selected surface are selected. Limited to the max search distance.</string>
        </property>
        <property name="text">
         <string>Surface-Point Tolerance:</string>
        </property>
       </widget>
      </item>
-     <item row="0" column="1">
+     <item row="1" column="1">
       <widget class="QDoubleSpinBox" name="doubleSpinBoxTolerance">
        <property name="enabled">
         <bool>false</bool>
@@ -96,13 +147,23 @@
         <number>6</number>
        </property>
        <property name="maximum">
-        <double>99.999999000000003</double>
+        <double>1000000.000000000000000</double>
        </property>
-       <property name="singleStep">
-        <double>0.000001000000000</double>
+       <property name="stepType">
+        <enum>QAbstractSpinBox::AdaptiveDecimalStepType</enum>
        </property>
        <property name="value">
         <double>0.000010000000000</double>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="0" colspan="3">
+      <widget class="QLabel" name="labelDistanceCacheStatus">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="text">
+        <string>Distances not computed.</string>
        </property>
       </widget>
      </item>

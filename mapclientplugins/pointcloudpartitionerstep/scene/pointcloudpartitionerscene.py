@@ -141,6 +141,8 @@ class PointCloudPartitionerScene(object):
         self._update_graphic_point_size()
 
     def _update_graphic_point_size(self):
+        if self._node_graphics is None or self._selection_graphics is None:
+            return
         _set_graphic_point_size(self._node_graphics, self._data_point_base_size * self._pixel_scale)
         _set_graphic_point_size(self._selection_graphics, self._data_point_base_size * self._pixel_scale)
         for graphic in self._group_graphics:
