@@ -914,26 +914,28 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         return None
 
     def _load_deleted_surfaces(self):
+        """
+        Set up the delete history. It always starts with "--", meaning nothing deleted, so that every
+        deletion can be undone, followed by any deletions saved in the settings.
+        """
+        deleted_surfaces = []
         if os.path.isfile(self._settings_file()):
             with open(self._settings_file()) as f:
                 settings = json.load(f)
+            deleted_surfaces = settings.get("deleted_surfaces", [])
 
-            mesh_group = self._create_element_group_from_identifiers([])
+        self._selection_ui.comboBoxDeleteSurfaceHistory.blockSignals(True)
+        self._selection_ui.comboBoxDeleteSurfaceHistory.clear()
+        self._selection_ui.comboBoxDeleteSurfaceHistory.addItem("--", self._create_element_group_from_identifiers([]))
 
-            self._selection_ui.comboBoxDeleteSurfaceHistory.blockSignals(True)
-            self._selection_ui.comboBoxDeleteSurfaceHistory.clear()
-            self._selection_ui.comboBoxDeleteSurfaceHistory.addItem(f"--", mesh_group)
+        for deleted_surface in deleted_surfaces:
+            mesh_group = self._create_element_group_from_identifiers(deleted_surface)
+            self._selection_ui.comboBoxDeleteSurfaceHistory.addItem(f"Size: {mesh_group.getSize()}", mesh_group)
 
-            if "deleted_surfaces" in settings:
-                deleted_surfaces = settings["deleted_surfaces"]
-                for deleted_surface in deleted_surfaces:
-                    mesh_group = self._create_element_group_from_identifiers(deleted_surface)
-                    self._selection_ui.comboBoxDeleteSurfaceHistory.addItem(f"Size: {mesh_group.getSize()}", mesh_group)
-
-            self._selection_ui.comboBoxDeleteSurfaceHistory.setCurrentIndex(
-                self._selection_ui.comboBoxDeleteSurfaceHistory.count() - 1)
-            self._update_delete_field_function_2()
-            self._selection_ui.comboBoxDeleteSurfaceHistory.blockSignals(False)
+        self._selection_ui.comboBoxDeleteSurfaceHistory.setCurrentIndex(
+            self._selection_ui.comboBoxDeleteSurfaceHistory.count() - 1)
+        self._update_delete_field_function_2()
+        self._selection_ui.comboBoxDeleteSurfaceHistory.blockSignals(False)
 
     def _save_settings(self):
         if not os.path.exists(self._location):
