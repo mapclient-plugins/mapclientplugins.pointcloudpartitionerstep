@@ -19,6 +19,7 @@ from cmlibs.widgets.handlers.scenemanipulation import SceneManipulation
 from cmlibs.widgets.ui.ui_buttonswidget import Ui_Buttons
 from cmlibs.zinc.material import Material
 
+from mapclientplugins.pointcloudpartitionerstep.model.pointcloudpartitionermodel import SEARCH_METHODS, SEARCH_METHOD_MESH
 from mapclientplugins.pointcloudpartitionerstep.scene.pointcloudpartitionerscene import PointCloudPartitionerScene
 from mapclientplugins.pointcloudpartitionerstep.view.customsceneselection import CustomSceneSelection, MODE_MAP, \
     TYPE_MAP
@@ -68,6 +69,13 @@ def _element_ids(mesh_group):
     return identifiers
 
 
+def _default_coordinates_index(field_list):
+    """
+    Index of the field named "coordinates" in field_list if there is one, otherwise the first field after "---".
+    """
+    return field_list.index("coordinates") if "coordinates" in field_list else 1
+
+
 def _documentation_button_clicked():
     webbrowser.open(
         "https://abi-mapping-tools.readthedocs.io/en/latest/mapclientplugins.pointcloudpartitionerstep/docs/index.html")
@@ -99,6 +107,10 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._progress_dialog = None
         self._loaded_tolerance = None
         self._loaded_search_radius = None
+        self._loaded_surface_group = None
+        self._loaded_search_method = None
+        self._loaded_exterior_surfaces_only = None
+        self._not_deleted_surfaces_field = None
 
         self._groups = []
         self._group_materials = []
@@ -106,6 +118,7 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._setup_table_view()
         self._setup_selection_mode_combo_box()
         self._setup_selection_type_combo_box()
+        self._selection_ui.comboBoxSearchMethod.addItems(SEARCH_METHODS)
         self._setup_point_size_spin_box()
         self._make_connections()
 
@@ -135,6 +148,9 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._display_settings_ui.checkBoxSurfacesVisibility.stateChanged.connect(self._scene.set_surfaces_visibility)
         self._display_settings_ui.checkBoxPointsVisibility.stateChanged.connect(self._scene.set_points_visibility)
         self._display_settings_ui.pointSizeSpinBox.valueChanged.connect(self._scene.set_point_size)
+        self._display_settings_ui.comboBoxSurfaceGroup.currentIndexChanged.connect(self._update_surface_graphics_subgroup)
+        self._display_settings_ui.checkBoxExteriorSurfacesOnly.stateChanged.connect(self._exterior_surfaces_only_changed)
+        self._selection_ui.comboBoxSearchMethod.currentIndexChanged.connect(self._search_method_changed)
         self._ui.widgetZinc.handler_activated.connect(self._update_label_text)
         self._ui.widgetZinc.selection_updated.connect(self._selection_updated)
         self._group_points_ui.groupTableView.itemDelegateForColumn(1).button_clicked.connect(
@@ -187,12 +203,12 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
     def _setup_field_combo_boxes(self):
         self._coordinates_ui.pointsFieldComboBox.addItems(self._points_field_list)
         if self._coordinates_ui.pointsFieldComboBox.count() > 1:
-            self._coordinates_ui.pointsFieldComboBox.setCurrentIndex(1)
+            self._coordinates_ui.pointsFieldComboBox.setCurrentIndex(_default_coordinates_index(self._points_field_list))
             self._update_point_cloud_field()
 
         self._coordinates_ui.meshFieldComboBox.addItems(self._surfaces_field_list)
         if self._coordinates_ui.meshFieldComboBox.count() > 1:
-            self._coordinates_ui.meshFieldComboBox.setCurrentIndex(1)
+            self._coordinates_ui.meshFieldComboBox.setCurrentIndex(_default_coordinates_index(self._surfaces_field_list))
             self._update_mesh_field()
 
     def _update_point_cloud_field(self):
@@ -245,7 +261,87 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._update_node_graphics_subgroup()
         self._setup_field_combo_boxes()
         self._load_deleted_surfaces()
+        self._apply_surface_settings()
+        self._setup_surface_group_combo_box()
         self._apply_search_settings()
+
+    def _apply_surface_settings(self):
+        """
+        Set the search method and exterior surfaces option from the saved settings.
+        Exterior surfaces only applies to meshes with 3D elements.
+        """
+        method = self._loaded_search_method if self._loaded_search_method in SEARCH_METHODS else SEARCH_METHOD_MESH
+        self._selection_ui.comboBoxSearchMethod.blockSignals(True)
+        self._selection_ui.comboBoxSearchMethod.setCurrentText(method)
+        self._selection_ui.comboBoxSearchMethod.blockSignals(False)
+
+        check_box = self._display_settings_ui.checkBoxExteriorSurfacesOnly
+        check_box.blockSignals(True)
+        if self._loaded_exterior_surfaces_only is not None:
+            check_box.setChecked(self._loaded_exterior_surfaces_only)
+        check_box.setEnabled(self._model.has_volume_mesh())
+        check_box.blockSignals(False)
+        self._scene.set_surfaces_exterior(self._exterior_surfaces_only())
+
+    def _exterior_surfaces_only(self):
+        return self._display_settings_ui.checkBoxExteriorSurfacesOnly.isChecked() and self._model.has_volume_mesh()
+
+    def _exterior_surfaces_only_changed(self):
+        self._scene.set_surfaces_exterior(self._exterior_surfaces_only())
+        self._reset_distance_cache()
+
+    def _search_method_changed(self):
+        self._reset_distance_cache()
+
+    def _setup_surface_group_combo_box(self):
+        combo_box = self._display_settings_ui.comboBoxSurfaceGroup
+        combo_box.blockSignals(True)
+        combo_box.clear()
+        combo_box.addItem("---")
+        combo_box.addItems(self._model.get_surface_group_names())
+        if self._loaded_surface_group is not None:
+            index = combo_box.findText(self._loaded_surface_group)
+            combo_box.setCurrentIndex(max(index, 0))
+        combo_box.blockSignals(False)
+        self._update_surface_graphics_subgroup()
+
+    def _selected_surface_group(self):
+        group_name = self._display_settings_ui.comboBoxSurfaceGroup.currentText()
+        return None if group_name == "---" else self._model.find_surface_group(group_name)
+
+    def _displayed_surface_group_condition(self):
+        """
+        Get a field that is true on the displayed surfaces of the chosen surface group:
+        not deleted, and exterior if only exterior surfaces are shown. None if no group is chosen.
+        """
+        group = self._selected_surface_group()
+        if group is None:
+            return None
+
+        field_module = group.getFieldmodule()
+        with ChangeManager(field_module):
+            condition = group
+            if self._not_deleted_surfaces_field is not None:
+                condition = field_module.createFieldAnd(condition, self._not_deleted_surfaces_field)
+            if self._exterior_surfaces_only():
+                condition = field_module.createFieldAnd(condition, self._model.create_exterior_condition())
+        return condition
+
+    def _update_surface_graphics_subgroup(self):
+        """
+        Show the surfaces in the chosen surface group that have not been deleted.
+        """
+        group = self._selected_surface_group()
+        subgroup_field = self._not_deleted_surfaces_field
+        if group is not None:
+            if subgroup_field is None:
+                subgroup_field = group
+            else:
+                field_module = group.getFieldmodule()
+                with ChangeManager(field_module):
+                    subgroup_field = field_module.createFieldAnd(group, subgroup_field)
+
+        self._scene.set_surface_graphics_subgroup_field(subgroup_field)
 
     def _apply_search_settings(self):
         """
@@ -507,13 +603,6 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         self._selection_ui.comboBoxDeleteSurfaceHistory.setEnabled(current_selection_type == "Surface Sections")
         self._update_search_widgets_enabled()
 
-    def _connected_set_index(self, element_id):
-        for index, connected_set in enumerate(self._connected_sets):
-            if element_id in connected_set:
-                return index
-
-        return -1
-
     def _prepare_progress_dialog(self, label_text, button_text, total):
         progress = QtWidgets.QProgressDialog(label_text, button_text, 0, total, self)
         progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
@@ -525,14 +614,12 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
 
         :return: True if the distances are available, False if the computation was cancelled.
         """
-        if not self._ensure_connected_sets():
-            return False
-
         search_radius = self._selection_ui.doubleSpinBoxSearchRadius.value()
+        method = self._selection_ui.comboBoxSearchMethod.currentText()
         self._progress_dialog = self._prepare_progress_dialog("Calculating locations ...", "Cancel", 1000)
         ignore_identifiers = self._list_ignore_element_identifiers()
-        completed = self._model.compute_point_surface_distances(self._connected_sets, ignore_identifiers, search_radius,
-                                                                self._progress_dialog)
+        completed = self._model.compute_point_surface_distances(method, ignore_identifiers, search_radius,
+                                                                self._exterior_surfaces_only(), self._progress_dialog)
         self._progress_dialog.close()
         self._update_distance_cache_status()
         return completed
@@ -552,14 +639,15 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         if not self._distance_cache_is_current() and not self._compute_point_surface_distances():
             return
 
-        index = self._connected_set_index(element.getIdentifier())
         tolerance = self._selection_ui.doubleSpinBoxTolerance.value()
-        conditional_field = self._model.create_points_near_surface_condition(index, tolerance)
+        point_identifiers = self._model.get_point_identifiers_near_elements(set(_element_ids(selection_mesh_group)), tolerance)
 
         selection_group = self._get_node_selection_group()
+        data_points = self._model.get_data_points()
         scene = self._model.get_points_region().getScene()
         with ChangeManager(scene):
-            selection_group.addNodesConditional(conditional_field)
+            for identifier in point_identifiers:
+                selection_group.addNode(data_points.findNodeByIdentifier(identifier))
 
         selection_mesh_group.removeAllElements()
         self._selection_updated()
@@ -609,7 +697,8 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
 
     def _update_search_widgets_enabled(self):
         whole_surfaces = self._selection_ui.comboBoxSelectionType.currentText() == "Whole Surfaces"
-        for widget in [self._selection_ui.labelSearchRadius, self._selection_ui.doubleSpinBoxSearchRadius,
+        for widget in [self._selection_ui.labelSearchMethod, self._selection_ui.comboBoxSearchMethod,
+                       self._selection_ui.labelSearchRadius, self._selection_ui.doubleSpinBoxSearchRadius,
                        self._selection_ui.pushButtonComputeDistances, self._selection_ui.labelTolerance,
                        self._selection_ui.doubleSpinBoxTolerance, self._selection_ui.labelDistanceCacheStatus]:
             widget.setEnabled(whole_surfaces)
@@ -651,7 +740,18 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
         return True
 
     def _select_connected_mesh_elements(self, mesh_selection_group):
+        """
+        Extend the selection to the whole surface: all the displayed surfaces of the chosen
+        surface group, or with no surface group, the connected surface containing the selection.
+        """
         field_module = self._model.get_mesh_coordinates().getFieldmodule()
+        displayed_condition = self._displayed_surface_group_condition()
+        if displayed_condition is not None:
+            scene = field_module.getRegion().getScene()
+            with ChangeManager(scene):
+                mesh_selection_group.addElementsConditional(displayed_condition)
+            return
+
         if not self._ensure_connected_sets():
             return
 
@@ -712,9 +812,9 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
                 element_field_group = item_data.getFieldGroup()
                 all_delete_groups = field_module.createFieldOr(all_delete_groups, element_field_group)
 
-            not_field = field_module.createFieldNot(all_delete_groups)
+            self._not_deleted_surfaces_field = field_module.createFieldNot(all_delete_groups)
 
-            self._scene.set_surface_graphics_subgroup_field(not_field)
+        self._update_surface_graphics_subgroup()
 
     def _delete_surface_history_index_changed(self, index):
         self._update_delete_field_function_2()
@@ -806,6 +906,9 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
                 self._display_settings_ui.pointSizeSpinBox.setValue(settings["point_size"])
             self._loaded_tolerance = settings.get("tolerance")
             self._loaded_search_radius = settings.get("search_radius")
+            self._loaded_surface_group = settings.get("surface_group")
+            self._loaded_search_method = settings.get("search_method")
+            self._loaded_exterior_surfaces_only = settings.get("exterior_surfaces_only")
 
             return settings["input_hash"] if "input_hash" in settings else None
         return None
@@ -846,6 +949,9 @@ class PointCloudPartitionerWidget(QtWidgets.QMainWindow):
             "point_size": self._display_settings_ui.pointSizeSpinBox.value(),
             "tolerance": self._selection_ui.doubleSpinBoxTolerance.value(),
             "search_radius": self._selection_ui.doubleSpinBoxSearchRadius.value(),
+            "surface_group": self._display_settings_ui.comboBoxSurfaceGroup.currentText(),
+            "search_method": self._selection_ui.comboBoxSearchMethod.currentText(),
+            "exterior_surfaces_only": self._display_settings_ui.checkBoxExteriorSurfacesOnly.isChecked(),
             "deleted_surfaces": deleted_surfaces,
         }
 

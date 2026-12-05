@@ -9,8 +9,23 @@ from cmlibs.utils.zinc.general import ChangeManager
 from cmlibs.utils.zinc.region import convert_nodes_to_datapoints
 from cmlibs.utils.zinc.scene import scene_create_selection_group
 from cmlibs.zinc.context import Context
-from cmlibs.zinc.field import Field
+from cmlibs.zinc.element import Element
+from cmlibs.zinc.field import Field, FieldFindMeshLocation
 from cmlibs.zinc.result import RESULT_OK
+
+
+SEARCH_METHOD_MESH = "Mesh"
+SEARCH_METHOD_TRIANGLES = "Triangles"
+SEARCH_METHODS = [SEARCH_METHOD_MESH, SEARCH_METHOD_TRIANGLES]
+
+# Inverse of the cubic Bernstein basis sampled at xi = 0, 1/3, 2/3, 1. Multiplying samples of a
+# polynomial of degree <= 3 at those xi gives its Bezier control points.
+_BERNSTEIN_INVERSE = [
+    [1.0, 0.0, 0.0, 0.0],
+    [-5.0 / 6.0, 3.0, -1.5, 1.0 / 3.0],
+    [1.0 / 3.0, -1.5, 3.0, -5.0 / 6.0],
+    [0.0, 0.0, 0.0, 1.0],
+]
 
 
 class PointCloudPartitionerModel(object):
@@ -20,8 +35,8 @@ class PointCloudPartitionerModel(object):
         self._mesh_coordinates_field = None
         self._point_cloud_data_points = None
         self._point_selection_group = None
-        self._surface_index_field = None
-        self._surface_distance_field = None
+        # Map of data point identifier to (nearest element identifier, distance) for points within the search radius.
+        self._point_surface_cache = {}
         self._cached_search_radius = None
         self._mesh = None
 
@@ -52,49 +67,56 @@ class PointCloudPartitionerModel(object):
 
     def reset_point_surface_cache(self):
         """
-        Clear the cached nearest surface index and distance for each data point.
-        The cache fields are undefined on the data points so they are not written out.
+        Clear the cached nearest element and distance for each data point.
         """
         self._cached_search_radius = None
-        if self._surface_index_field is None:
-            return
+        self._point_surface_cache = {}
 
-        data_points = self.get_data_points()
-        field_module = self._surface_index_field.getFieldmodule()
-        with ChangeManager(field_module):
-            node_template = data_points.createNodetemplate()
-            node_template.undefineField(self._surface_index_field)
-            node_template.undefineField(self._surface_distance_field)
-            node_iterator = data_points.createNodeiterator()
-            node = node_iterator.next()
-            while node.isValid():
-                node.merge(node_template)
-                node = node_iterator.next()
+    def get_point_identifiers_near_elements(self, element_identifiers, tolerance):
+        """
+        Get the identifiers of the data points whose nearest element is one of element_identifiers
+        and which are closer than tolerance to it.
 
-    def create_points_near_surface_condition(self, surface_index, tolerance):
+        :param element_identifiers: Set of element identifiers.
+        :param tolerance: Distance from the surface.
+        :return: List of data point identifiers.
         """
-        Create a field that is true for data points whose nearest surface is surface_index
-        and which are within tolerance of it. Data points without a cached surface are false.
+        return [identifier for identifier, (element_identifier, distance) in self._point_surface_cache.items()
+                if distance < tolerance and element_identifier in element_identifiers]
+
+    def has_volume_mesh(self):
         """
-        field_module = self._surface_index_field.getFieldmodule()
-        with ChangeManager(field_module):
-            on_surface = field_module.createFieldEqualTo(self._surface_index_field,
-                                                         field_module.createFieldConstant(surface_index))
-            within_tolerance = field_module.createFieldLessThan(self._surface_distance_field,
-                                                                field_module.createFieldConstant(tolerance))
-            return field_module.createFieldAnd(on_surface, within_tolerance)
+        Whether the surfaces region has 3D elements, so its surfaces can be interior or exterior.
+        """
+        mesh3d = self._surfaces_region.getFieldmodule().findMeshByDimension(3)
+        return mesh3d.getSize() > 0
+
+    def create_exterior_condition(self):
+        """
+        Create a field that is true on the exterior surfaces of a 3D mesh.
+        """
+        return self._surfaces_region.getFieldmodule().createFieldIsExterior()
 
     def mean_element_edge_length(self):
         """
-        Get the mean edge length of the surface mesh elements, or None if it cannot be computed.
+        Get the mean straight-line edge length of the surface mesh elements, or None if it cannot be computed.
         """
-        _, element_points, _ = _transform_mesh_to_list_form(self._mesh, self.get_mesh_coordinates(), [])
+        coordinates = self.get_mesh_coordinates()
+        if coordinates is None or self._mesh is None:
+            return None
+
+        field_cache = coordinates.getFieldmodule().createFieldcache()
         total = 0.0
         count = 0
-        for pts in element_points:
-            for edge_start, edge_end in _element_edges(pts):
-                total += magnitude(sub(edge_end, edge_start))
-                count += 1
+        element_iterator = self._mesh.createElementiterator()
+        element = element_iterator.next()
+        while element.isValid():
+            pts = _element_corner_points(element, field_cache, coordinates)
+            if pts is not None:
+                for edge_start, edge_end in _element_edges(pts):
+                    total += magnitude(sub(edge_end, edge_start))
+                    count += 1
+            element = element_iterator.next()
 
         return total / count if count else None
 
@@ -106,6 +128,10 @@ class PointCloudPartitionerModel(object):
             self._surfaces_region.readFile(surface_segmentation_file_location)
             datapoints = surface_segmentation_field_module.findNodesetByFieldDomainType(Field.DOMAIN_TYPE_DATAPOINTS)
             datapoints.destroyAllNodes()
+            # Don't start with a selection that was saved in the surfaces file.
+            saved_selection = surface_segmentation_field_module.findFieldByName(".scene_selection").castGroup()
+            if saved_selection.isValid():
+                saved_selection.clear()
 
         points_field_module = self._points_region.getFieldmodule()
         points_region_nodes = points_field_module.findNodesetByName("nodes")
@@ -161,6 +187,33 @@ class PointCloudPartitionerModel(object):
     def get_mesh(self):
         return self._mesh
 
+    def get_surface_group_names(self):
+        """
+        Get the names of the groups in the surfaces region that contain surface elements,
+        excluding hidden groups whose names start with '.', e.g. .scene_selection.
+        """
+        field_module = self._surfaces_region.getFieldmodule()
+        names = []
+        field_iterator = field_module.createFielditerator()
+        field = field_iterator.next()
+        while field.isValid():
+            group = field.castGroup()
+            name = field.getName()
+            if group.isValid() and not name.startswith('.'):
+                mesh_group = group.getMeshGroup(self._mesh)
+                if mesh_group.isValid() and mesh_group.getSize() > 0:
+                    names.append(name)
+            field = field_iterator.next()
+
+        return sorted(names, key=str.casefold)
+
+    def find_surface_group(self, name):
+        """
+        Get the group field in the surfaces region with the given name, or None if there is none.
+        """
+        group = self._surfaces_region.getFieldmodule().findFieldByName(name).castGroup()
+        return group if group.isValid() else None
+
     def _create_selection_filter(self):
         m = self._context.getScenefiltermodule()
         # r1 = m.createScenefilterRegion(self._detection_model.get_region())
@@ -184,101 +237,281 @@ class PointCloudPartitionerModel(object):
         material_module = self._context.getMaterialmodule()
         material_module.defineStandardMaterials()
 
-    def compute_point_surface_distances(self, connected_sets, ignore_identifiers, search_radius, progress_bar=None):
+    def _create_search_mesh_group(self, ignore_identifiers, exterior_only):
         """
-        For every data point within search_radius of the surface mesh, cache the index of the
-        connected set containing the nearest element and the distance to it.
+        Create a mesh group of the surface elements to search, leaving out ignored elements and,
+        if exterior_only is set and the mesh has 3D elements, interior surfaces.
+        """
+        field_module = self._surfaces_region.getFieldmodule()
+        with ChangeManager(field_module):
+            group = field_module.createFieldGroup()
+            mesh_group = group.createMeshGroup(self._mesh)
+            if exterior_only and self.has_volume_mesh():
+                mesh_group.addElementsConditional(self.create_exterior_condition())
+            else:
+                mesh_group.addElementsConditional(field_module.createFieldConstant(1.0))
+            for identifier in ignore_identifiers:
+                element = self._mesh.findElementByIdentifier(identifier)
+                if element.isValid():
+                    mesh_group.removeElement(element)
 
-        :param connected_sets: List of sets of element identifiers, one per connected surface.
+        return group, mesh_group
+
+    def compute_point_surface_distances(self, method, ignore_identifiers, search_radius, exterior_only=True, progress_bar=None):
+        """
+        For every data point within search_radius of the surface mesh, cache the nearest element
+        and the distance to it.
+
+        :param method: SEARCH_METHOD_MESH to find the exact nearest location on the mesh with Zinc, or
+            SEARCH_METHOD_TRIANGLES to approximate each element by triangles between its corners.
         :param ignore_identifiers: Identifiers of elements to leave out of the search.
         :param search_radius: Maximum distance from the surface to search.
+        :param exterior_only: For a 3D mesh, only search its exterior surfaces.
         :param progress_bar: Optional QProgressDialog.
         :return: True if the computation completed, False if it was cancelled.
         """
         self.reset_point_surface_cache()
+        progress = _Progress(progress_bar)
 
-        data_points = self.get_data_points()
-        point_coordinate_field = self.get_point_cloud_coordinates()
-        data_points_identifiers, data_points_location = _get_data_points(data_points, point_coordinate_field)
-        num_data_points = len(data_points_location)
+        data_points_identifiers, data_points_location = _get_data_points(self.get_data_points(), self.get_point_cloud_coordinates())
+        _search_group, search_mesh_group = self._create_search_mesh_group(ignore_identifiers, exterior_only)
+        coordinates = self.get_mesh_coordinates()
 
-        element_identifiers, element_points, element_data = _transform_mesh_to_list_form(self._mesh, self.get_mesh_coordinates(), ignore_identifiers, progress_bar)
-        if element_identifiers is None:
+        if method == SEARCH_METHOD_TRIANGLES:
+            objects = _create_triangle_objects(search_mesh_group, coordinates, progress)
+        else:
+            objects = _create_element_box_objects(search_mesh_group, coordinates, progress)
+        if objects is None:
             return False
-        num_elements = len(element_identifiers)
-
-        update_indexes = {}
-        if progress_bar is not None:
-            update_interval = max(1, num_elements // 200)
-            update_indexes = set([i for i in range(update_interval)] + [i for i in range(update_interval, num_elements, update_interval)])
-            progress_bar.setValue(0)
-            progress_bar.setLabelText("Rendering in Octree ...")
-            progress_bar.setMaximum(num_elements)
-
-        connected_surface_map = {c: i for i, k in enumerate(connected_sets) for c in k}
 
         # Populate Octree, bounding both the data points and the mesh so objects subdivide well.
-        bb = _bounding_box(data_points_location + [pt for pts in element_points for pt in pts])
-        o = VolumeOctree(bb, search_radius)
-        for i, t in enumerate(element_points):
-            if len(t) < 3 or element_identifiers[i] not in connected_surface_map:
-                continue
-            obj = DataObject({
-                "identifier": element_identifiers[i],
-                "surface": connected_surface_map[element_identifiers[i]],
-                "points": t,
-            })
-            o.insert_object(obj)
-            if i in update_indexes:
-                progress_bar.setValue(i)
-                if progress_bar.wasCanceled():
-                    return False
+        bb = _bounding_box(data_points_location + [pt for obj in objects for pt in obj.points()])
+        octree = VolumeOctree(bb, search_radius)
+        progress.start("Rendering in Octree ...", len(objects))
+        for i, obj in enumerate(objects):
+            octree.insert_object(obj)
+            if progress.update(i):
+                return False
 
-        if progress_bar is not None:
-            progress_bar.setValue(num_elements)
+        progress.start("Finding data point surface ...", len(data_points_location))
+        if method == SEARCH_METHOD_TRIANGLES:
+            point_surface_map = _find_nearest_triangles(octree, data_points_identifiers, data_points_location, search_radius, progress)
+        else:
+            point_surface_map = _find_nearest_mesh_locations(octree, self._mesh, coordinates, data_points_identifiers, data_points_location, search_radius, progress)
+        if point_surface_map is None:
+            return False
 
-        if progress_bar is not None:
-            update_interval = max(1, num_data_points // 200)
-            update_indexes = set([i for i in range(update_interval)] + [i for i in range(update_interval, num_data_points, update_interval)])
-            progress_bar.setValue(0)
-            progress_bar.setLabelText("Finding data point surface ...")
-            progress_bar.setMaximum(num_data_points)
-
-        data_point_surface_map = {}
-        for i, p in enumerate(data_points_location):
-            found = o.find_object(p)
-            if found:
-                data_point_surface_map[data_points_identifiers[i]] = (found.surface(), found.distance(p, search_radius))
-
-            if i in update_indexes:
-                progress_bar.setValue(i)
-                if progress_bar.wasCanceled():
-                    return False
-
-        field_module = point_coordinate_field.getFieldmodule()
-        with ChangeManager(field_module):
-            if self._surface_index_field is None:
-                self._surface_index_field = field_module.createFieldFiniteElement(1)
-                self._surface_distance_field = field_module.createFieldFiniteElement(1)
-
-            datapoint_template = data_points.createNodetemplate()
-            datapoint_template.defineField(self._surface_index_field)
-            datapoint_template.defineField(self._surface_distance_field)
-
-            point_cache = field_module.createFieldcache()
-            for identifier, (surface_index, distance) in data_point_surface_map.items():
-                point_datapoint = data_points.findNodeByIdentifier(identifier)
-                point_datapoint.merge(datapoint_template)
-                point_cache.setNode(point_datapoint)
-                self._surface_index_field.assignReal(point_cache, surface_index)
-                self._surface_distance_field.assignReal(point_cache, distance)
-
+        self._point_surface_cache = point_surface_map
         self._cached_search_radius = search_radius
-
-        if progress_bar is not None:
-            progress_bar.setValue(num_data_points)
-
+        progress.finish()
         return True
+
+
+class _Progress:
+    """
+    Report progress to an optional QProgressDialog about 200 times per stage.
+    """
+
+    def __init__(self, progress_bar):
+        self._progress_bar = progress_bar
+        self._interval = 1
+        self._maximum = 0
+
+    def start(self, label, maximum):
+        self._maximum = maximum
+        self._interval = max(1, maximum // 200)
+        if self._progress_bar is not None:
+            self._progress_bar.setLabelText(label)
+            self._progress_bar.setMaximum(max(1, maximum))
+            self._progress_bar.setValue(0)
+
+    def update(self, index):
+        """
+        :return: True if the user cancelled.
+        """
+        if self._progress_bar is not None and index % self._interval == 0:
+            self._progress_bar.setValue(index)
+            return self._progress_bar.wasCanceled()
+        return False
+
+    def finish(self):
+        if self._progress_bar is not None:
+            self._progress_bar.setValue(self._progress_bar.maximum())
+
+
+def _mesh_group_elements(mesh_group):
+    elements = []
+    element_iterator = mesh_group.createElementiterator()
+    element = element_iterator.next()
+    while element.isValid():
+        elements.append(element)
+        element = element_iterator.next()
+    return elements
+
+
+def _create_triangle_objects(mesh_group, coordinates, progress):
+    """
+    Create octree objects approximating each element by triangles between its corners.
+    Exact for linear triangle meshes such as those from STL files.
+    """
+    field_cache = coordinates.getFieldmodule().createFieldcache()
+    elements = _mesh_group_elements(mesh_group)
+    progress.start("Analysing elements ...", len(elements))
+    objects = []
+    for i, element in enumerate(elements):
+        pts = _element_corner_points(element, field_cache, coordinates)
+        if pts is not None:
+            objects.append(DataObject({"identifier": element.getIdentifier(), "points": pts}))
+        if progress.update(i):
+            return None
+    return objects
+
+
+def _create_element_box_objects(mesh_group, coordinates, progress):
+    """
+    Create octree objects for the bounding box of each element.
+    """
+    field_cache = coordinates.getFieldmodule().createFieldcache()
+    elements = _mesh_group_elements(mesh_group)
+    progress.start("Bounding elements ...", len(elements))
+    objects = []
+    for i, element in enumerate(elements):
+        box = _element_bounding_box(element, field_cache, coordinates)
+        centre = _element_centre_point(element, field_cache, coordinates)
+        if box is not None and centre is not None:
+            objects.append(ElementBoxObject(element, box, centre))
+        if progress.update(i):
+            return None
+    return objects
+
+
+def _find_nearest_triangles(octree, identifiers, locations, search_radius, progress):
+    point_surface_map = {}
+    for i, p in enumerate(locations):
+        found = octree.find_object(p)
+        if found:
+            point_surface_map[identifiers[i]] = (found.identifier(), found.distance(p, search_radius))
+        if progress.update(i):
+            return None
+    return point_surface_map
+
+
+def _find_nearest_mesh_locations(octree, mesh, coordinates, identifiers, locations, search_radius, progress):
+    """
+    For each point find the exact nearest location on the elements whose bounding boxes are
+    within search_radius, using a Zinc FindMeshLocation field restricted to those elements.
+    """
+    field_module = coordinates.getFieldmodule()
+    with ChangeManager(field_module):
+        candidate_group = field_module.createFieldGroup()
+        candidate_mesh_group = candidate_group.createMeshGroup(mesh)
+        point = field_module.createFieldConstant([0.0] * coordinates.getNumberOfComponents())
+        find_location = field_module.createFieldFindMeshLocation(point, coordinates, mesh)
+        find_location.setSearchMesh(candidate_mesh_group)
+        find_location.setSearchMode(FieldFindMeshLocation.SEARCH_MODE_NEAREST)
+        distance_field = field_module.createFieldMagnitude(
+            field_module.createFieldSubtract(field_module.createFieldEmbedded(coordinates, find_location), point))
+    field_cache = field_module.createFieldcache()
+
+    point_surface_map = {}
+    previous_candidates = None
+    for i, p in enumerate(locations):
+        candidates = octree.find_objects(p)
+        if candidates:
+            # The nearest element centre gives an upper bound on the nearest distance, so elements
+            # whose bounding boxes are further away than that cannot hold the nearest location.
+            upper_bound = min(magnitude(sub(p, c.centre())) for c in candidates)
+            candidates = [c for c in candidates if c.distance(p, search_radius) <= upper_bound]
+            candidate_identifiers = tuple(sorted(c.identifier() for c in candidates))
+            # Consecutive points are often close together, so only rebuild the search mesh when it changes.
+            if candidate_identifiers != previous_candidates:
+                with ChangeManager(field_module):
+                    candidate_mesh_group.removeAllElements()
+                    for candidate in candidates:
+                        candidate_mesh_group.addElement(candidate.element())
+                previous_candidates = candidate_identifiers
+
+            point.assignReal(field_cache, p)
+            element, _ = find_location.evaluateMeshLocation(field_cache, mesh.getDimension())
+            if element.isValid():
+                result, distance = distance_field.evaluateReal(field_cache, 1)
+                if result == RESULT_OK and distance < search_radius:
+                    point_surface_map[identifiers[i]] = (element.getIdentifier(), distance)
+
+        if progress.update(i):
+            return None
+    return point_surface_map
+
+
+def _element_corner_points(element, field_cache, coordinates):
+    """
+    Evaluate the coordinates at the corners of a 2D element, in Zinc local node order:
+    3 points for a triangle, 4 for a square. Returns None if the element can't be evaluated.
+    """
+    shape = element.getShapeType()
+    if shape == Element.SHAPE_TYPE_TRIANGLE:
+        corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    elif shape == Element.SHAPE_TYPE_SQUARE:
+        corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    else:
+        return None
+
+    pts = []
+    num_components = coordinates.getNumberOfComponents()
+    for xi in corners:
+        field_cache.setMeshLocation(element, xi)
+        result, value = coordinates.evaluateReal(field_cache, num_components)
+        if result != RESULT_OK:
+            return None
+        pts.append(value)
+    return pts
+
+
+def _element_centre_point(element, field_cache, coordinates):
+    """
+    Evaluate the coordinates at the centre of a 2D element, or None if it can't be evaluated.
+    """
+    shape = element.getShapeType()
+    xi = [1.0 / 3.0, 1.0 / 3.0] if shape == Element.SHAPE_TYPE_TRIANGLE else [0.5, 0.5]
+    field_cache.setMeshLocation(element, xi)
+    result, value = coordinates.evaluateReal(field_cache, coordinates.getNumberOfComponents())
+    return value if result == RESULT_OK else None
+
+
+def _element_bounding_box(element, field_cache, coordinates):
+    """
+    Get a bounding box guaranteed to contain a 2D element.
+
+    For a square element whose coordinates are at most cubic in each xi direction (linear and
+    quadratic Lagrange, cubic Lagrange and cubic Hermite), sampling 4 x 4 points gives the
+    polynomial exactly; converting the samples to the Bezier control net bounds the element by
+    the convex hull property. A triangle element is bounded by its corners, which is exact
+    for linear triangles.
+    """
+    shape = element.getShapeType()
+    if shape == Element.SHAPE_TYPE_TRIANGLE:
+        pts = _element_corner_points(element, field_cache, coordinates)
+        return None if pts is None else _bounding_box(pts)
+    if shape != Element.SHAPE_TYPE_SQUARE:
+        return None
+
+    num_components = coordinates.getNumberOfComponents()
+    samples = [[None] * 4 for _ in range(4)]
+    for i in range(4):
+        for j in range(4):
+            field_cache.setMeshLocation(element, [i / 3.0, j / 3.0])
+            result, value = coordinates.evaluateReal(field_cache, num_components)
+            if result != RESULT_OK:
+                return None
+            samples[i][j] = value
+
+    # control[a][b] = sum_i sum_j M[a][i] * samples[i][j] * M[b][j]
+    m = _BERNSTEIN_INVERSE
+    rows = [[[sum(m[a][i] * samples[i][j][c] for i in range(4)) for c in range(num_components)]
+             for j in range(4)] for a in range(4)]
+    control_points = [[sum(m[b][j] * rows[a][j][c] for j in range(4)) for c in range(num_components)]
+                      for a in range(4) for b in range(4)]
+    return _bounding_box(control_points)
 
 
 def _bounding_box(points):
@@ -377,63 +610,6 @@ def _get_data_points(data_points_group, coordinate_field):
     return identifiers, points
 
 
-def _transform_mesh_to_list_form(mesh, mesh_field, ignore_identifiers, progress_bar=None):
-    element_iterator = mesh.createElementiterator()
-    element = element_iterator.next()
-    element_data = []
-    element_nodes = []
-    element_identifiers = []
-    identifier_index_map = {}
-
-    field_module = mesh_field.getFieldmodule()
-
-    update_indexes = {}
-    if progress_bar is not None:
-        field_group = field_module.createFieldGroup()
-        mesh_group = field_group.getOrCreateMeshGroup(mesh)
-        mesh_group.addElementsConditional(mesh_field)
-        num_elements = mesh_group.getSize()
-        update_interval = max(1, num_elements // 200)
-        update_indexes = set([i for i in range(update_interval)] + [i for i in range(update_interval, num_elements, update_interval)])
-        progress_bar.setLabelText("Analysing elements ...")
-        progress_bar.setMaximum(num_elements)
-        progress_bar.setValue(0)
-
-    field_cache = field_module.createFieldcache()
-    num_components = mesh_field.getNumberOfComponents()
-    count = 0
-    with ChangeManager(field_module):
-        while element.isValid():
-            element_identifier = element.getIdentifier()
-            eft = element.getElementfieldtemplate(mesh_field, -1)
-            local_node_count = eft.getNumberOfLocalNodes()
-            node_identifiers = []
-            for index in range(local_node_count):
-                node = element.getNode(eft, index + 1)
-                field_cache.setNode(node)
-                result, value = mesh_field.evaluateReal(field_cache, num_components)
-                if result == RESULT_OK:
-                    node_identifiers.append(value)
-
-            identifier_index_map[element_identifier] = len(element_identifiers)
-            element_identifiers.append(element_identifier)
-            element_nodes.append(node_identifiers)
-
-            if count in update_indexes:
-                progress_bar.setValue(count)
-                if progress_bar.wasCanceled():
-                    return None, None, None
-            count += 1
-            element = element_iterator.next()
-
-    for ignore_identifier in sorted(ignore_identifiers, reverse=True):
-        index = identifier_index_map[ignore_identifier]
-        del element_identifiers[index]
-        del element_nodes[index]
-
-    return element_identifiers, element_nodes, element_data
-
-
 class DataObject:
 
     def __init__(self, data):
@@ -446,12 +622,43 @@ class DataObject:
     def points(self):
         return self._data["points"]
 
-    def surface(self):
-        return self._data["surface"]
-
     def distance(self, pt, tol):
         """
         Distance from pt to the closest point on this element.
         The caller compares the result with tol.
         """
         return min(_point_triangle_distance(pt, *t) for t in self._triangles)
+
+
+class ElementBoxObject:
+    """
+    Octree object for the bounding box of an element.
+    """
+
+    def __init__(self, element, box, centre):
+        self._element = element
+        self._identifier = element.getIdentifier()
+        self._box = box
+        self._centre = centre
+
+    def identifier(self):
+        return self._identifier
+
+    def element(self):
+        return self._element
+
+    def centre(self):
+        """
+        A point on the element.
+        """
+        return self._centre
+
+    def points(self):
+        return self._box
+
+    def distance(self, pt, tol):
+        """
+        Distance from pt to the bounding box, 0.0 if inside. A lower bound on the distance to the element.
+        """
+        lower, upper = self._box
+        return magnitude([max(lower[i] - pt[i], 0.0, pt[i] - upper[i]) for i in range(len(pt))])

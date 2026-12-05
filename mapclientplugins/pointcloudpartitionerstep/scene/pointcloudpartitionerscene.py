@@ -177,9 +177,12 @@ class PointCloudPartitionerScene(object):
             self._node_graphics.setSubgroupField(field)
 
     def set_surface_graphics_subgroup_field(self, field):
-        if self._surface_graphics is not None and field is not None:
+        """
+        Set the subgroup field for the surface graphics, or show all surfaces if field is None.
+        """
+        if self._surface_graphics is not None:
             with ChangeManager(self._surface_graphics.getScene()):
-                self._surface_graphics.setSubgroupField(field)
+                self._surface_graphics.setSubgroupField(Field() if field is None else field)
 
     def get_surface_graphics_subgroup_field(self):
         return self._surface_graphics.getSubgroupField()
@@ -190,6 +193,13 @@ class PointCloudPartitionerScene(object):
     def set_point_size(self, size):
         self._data_point_base_size = size
         self._update_graphic_point_size()
+
+    def set_surfaces_exterior(self, exterior):
+        """
+        Show only the exterior surfaces of a 3D mesh if exterior is True.
+        """
+        if self._surface_graphics is not None:
+            self._surface_graphics.setExterior(exterior)
 
     def set_surfaces_visibility(self, state):
         self._surface_graphics.setVisibilityFlag(state != 0)

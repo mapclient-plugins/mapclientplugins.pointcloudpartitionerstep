@@ -77,11 +77,23 @@ class Ui_Selection(object):
 
         self.gridLayout_4 = QGridLayout()
         self.gridLayout_4.setObjectName(u"gridLayout_4")
+        self.labelSearchMethod = QLabel(Selection)
+        self.labelSearchMethod.setObjectName(u"labelSearchMethod")
+        self.labelSearchMethod.setEnabled(False)
+
+        self.gridLayout_4.addWidget(self.labelSearchMethod, 0, 0, 1, 1)
+
+        self.comboBoxSearchMethod = QComboBox(Selection)
+        self.comboBoxSearchMethod.setObjectName(u"comboBoxSearchMethod")
+        self.comboBoxSearchMethod.setEnabled(False)
+
+        self.gridLayout_4.addWidget(self.comboBoxSearchMethod, 0, 1, 1, 2)
+
         self.labelSearchRadius = QLabel(Selection)
         self.labelSearchRadius.setObjectName(u"labelSearchRadius")
         self.labelSearchRadius.setEnabled(False)
 
-        self.gridLayout_4.addWidget(self.labelSearchRadius, 0, 0, 1, 1)
+        self.gridLayout_4.addWidget(self.labelSearchRadius, 1, 0, 1, 1)
 
         self.doubleSpinBoxSearchRadius = QDoubleSpinBox(Selection)
         self.doubleSpinBoxSearchRadius.setObjectName(u"doubleSpinBoxSearchRadius")
@@ -92,19 +104,19 @@ class Ui_Selection(object):
         self.doubleSpinBoxSearchRadius.setStepType(QAbstractSpinBox.AdaptiveDecimalStepType)
         self.doubleSpinBoxSearchRadius.setValue(1.000000000000000)
 
-        self.gridLayout_4.addWidget(self.doubleSpinBoxSearchRadius, 0, 1, 1, 1)
+        self.gridLayout_4.addWidget(self.doubleSpinBoxSearchRadius, 1, 1, 1, 1)
 
         self.pushButtonComputeDistances = QPushButton(Selection)
         self.pushButtonComputeDistances.setObjectName(u"pushButtonComputeDistances")
         self.pushButtonComputeDistances.setEnabled(False)
 
-        self.gridLayout_4.addWidget(self.pushButtonComputeDistances, 0, 2, 1, 1)
+        self.gridLayout_4.addWidget(self.pushButtonComputeDistances, 1, 2, 1, 1)
 
         self.labelTolerance = QLabel(Selection)
         self.labelTolerance.setObjectName(u"labelTolerance")
         self.labelTolerance.setEnabled(False)
 
-        self.gridLayout_4.addWidget(self.labelTolerance, 1, 0, 1, 1)
+        self.gridLayout_4.addWidget(self.labelTolerance, 2, 0, 1, 1)
 
         self.doubleSpinBoxTolerance = QDoubleSpinBox(Selection)
         self.doubleSpinBoxTolerance.setObjectName(u"doubleSpinBoxTolerance")
@@ -114,13 +126,13 @@ class Ui_Selection(object):
         self.doubleSpinBoxTolerance.setStepType(QAbstractSpinBox.AdaptiveDecimalStepType)
         self.doubleSpinBoxTolerance.setValue(0.000010000000000)
 
-        self.gridLayout_4.addWidget(self.doubleSpinBoxTolerance, 1, 1, 1, 1)
+        self.gridLayout_4.addWidget(self.doubleSpinBoxTolerance, 2, 1, 1, 1)
 
         self.labelDistanceCacheStatus = QLabel(Selection)
         self.labelDistanceCacheStatus.setObjectName(u"labelDistanceCacheStatus")
         self.labelDistanceCacheStatus.setEnabled(False)
 
-        self.gridLayout_4.addWidget(self.labelDistanceCacheStatus, 2, 0, 1, 3)
+        self.gridLayout_4.addWidget(self.labelDistanceCacheStatus, 3, 0, 1, 3)
 
 
         self.verticalLayout.addLayout(self.gridLayout_4)
@@ -194,6 +206,10 @@ class Ui_Selection(object):
         self.label_3.setText(QCoreApplication.translate("Selection", u"Selection Type:", None))
         self.label_2.setText(QCoreApplication.translate("Selection", u"Selection Mode:", None))
         self.pushButtonInvertSelection.setText(QCoreApplication.translate("Selection", u"Invert Selection", None))
+        self.labelSearchMethod.setText(QCoreApplication.translate("Selection", u"Search Method:", None))
+#if QT_CONFIG(tooltip)
+        self.comboBoxSearchMethod.setToolTip(QCoreApplication.translate("Selection", u"Mesh: exact nearest location on the mesh elements, found with Zinc. Triangles: treats each element as flat triangles between its corners, exact for STL meshes but approximate for curved elements.", None))
+#endif // QT_CONFIG(tooltip)
 #if QT_CONFIG(tooltip)
         self.labelSearchRadius.setToolTip(QCoreApplication.translate("Selection", u"Maximum distance from the surfaces to search for points. Changing it requires the distances to be computed again.", None))
 #endif // QT_CONFIG(tooltip)
